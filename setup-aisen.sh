@@ -15,7 +15,7 @@ for m in /dev/media*; do
 done
 [ -n "$MDEV" ] || { echo "rp1-cfe media device not found"; exit 1; }
 
-CAMSD=$(media-ctl -d "$MDEV" -p | grep -oE "aisen [0-9]+-0033" | head -n1)
+CAMSD=$(media-ctl -d "$MDEV" -p | grep -oE "aisen [0-9]+-[0-9a-f]{4}" | head -n1)
 [ -n "$CAMSD" ] || { echo "aisen subdev not found on $MDEV"; exit 1; }
 
 # video node behind csi2_ch0

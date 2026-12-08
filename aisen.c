@@ -7,23 +7,7 @@
  * so it works on the stock RPi OS kernel where the streams API is disabled).
  *
  * Presents ONE source pad, linked by the CFE to csi2 sink pad 0 / channel 0:
- *   pad0 -> csi2 sink0 -> csi2_ch0 : VC0 640x480 UYVY
- *
- *
- * 2 or 4 D-PHY data lanes, CONTINUOUS clock, link frequency from DT
- * (default 200 MHz = 400 Mbps/lane).
- *
- * Lane count = endpoint "data-lanes" (2 or 4). The overlay sets it on BOTH
- * endpoints (sensor and CSI) via the "2lane" parameter.
- *
- * The camera free-runs a continuous clock, so it must be started/stopped over
- * I2C on every stream (reg 0x30 @ 0x33). The CFE opens its receiver BEFORE
- * calling s_stream(1), so the LP->HS clock-lane transition caused by the I2C
- * start is seen by the D-PHY.
- *
- * Per-channel VC/DT is read by csi2_get_vc_dt() from this driver's
- * pad::get_frame_desc (exactly ONE CSI-2 entry per source pad). The source
- * is started/stopped via the video .s_stream op.
+ *  pad0 -> csi2 sink0 -> csi2_ch0 : VC0 640x480 UYVY
  *
  * Copyright (c) 2026
  */
@@ -52,15 +36,11 @@
 #define CANLAB_PAD_VC0		0
 #define CANLAB_NUM_PADS		1
 
-#define CANLAB_DEFAULT_LINK_FREQ_HZ	200000000ULL	/* clock lane = 200 MHz */
+#define CANLAB_NUM_LANES		4
+#define CANLAB_DEFAULT_LINK_FREQ_HZ	88540000ULL		/* 177.08 Mbps/lane */
 
-/* Camera start/stop control over I2C (i2c-11, addr 0x33, reg 0x30). */
-#define CANLAB_REG_CAMERA	0x30
-#define CANLAB_CAMERA_ON	0x01
-#define CANLAB_CAMERA_OFF	0x00
-
-#define CANLAB_MBUS_CODE	MEDIA_BUS_FMT_UYVY8_1X16	/* UYVY, CSI-2 DT 0x1e */
-#define CANLAB_BPP		16
+#define CANLAB_MBUS_CODE		MEDIA_BUS_FMT_UYVY8_1X16	/* UYVY, CSI-2 DT 0x1e */
+#define CANLAB_BPP			16
 
 /* Fixed camera output geometry. */
 #define CANLAB_WIDTH		640u
@@ -68,7 +48,7 @@
 #define CANLAB_VC		0
 #define CANLAB_DT		MIPI_CSI2_DT_YUV422_8B
 
-#define CANLAB_RESTART_DELAY_MS	20
+#define CANLAB_DELAY_MS		100
 
 #define CANLAB_MIN_WIDTH	64u
 #define CANLAB_MIN_HEIGHT	64u
@@ -93,16 +73,16 @@ struct canlab {
 
 	struct v4l2_ctrl_handler ctrls;
 
-	struct clk *xclk;			/* optional */
-	struct gpio_desc *reset_gpio;		/* optional, unused on this board */
+	struct clk *xclk;				/* optional */
+	struct gpio_desc *reset_gpio;	/* optional, unused on this board */
 	struct regulator *supply;		/* optional */
 
 	unsigned int num_data_lanes;
 	unsigned int bus_flags;			/* V4L2_MBUS_CSI2_* */
-	s64 link_freq;				/* Hz */
+	s64 link_freq;					/* Hz */
 	s64 link_freq_menu[1];
 
-	struct mutex lock;			/* protects streaming state + HW */
+	struct mutex lock;				/* protects streaming state + HW */
 	bool streaming;
 };
 
@@ -124,40 +104,102 @@ static void canlab_fill_default_fmt(struct v4l2_mbus_framefmt *fmt,
 	fmt->xfer_func = V4L2_XFER_FUNC_709;
 }
 
+struct sensor_reg {
+	u16 reg;
+	u16 val;
+	u16 delay_ms;
+};
+
+static const struct sensor_reg sensor_stop_seq[] = {
+	{ 0x0004, 0x0000, 0 },
+	{ 0x0518, 0x0000, 0 },
+	{ 0x051A, 0x0000, 0 },
+	{ 0x0204, 0x0000, 0 },
+	{ 0x0206, 0x0000, CANLAB_DELAY_MS },
+};
+
+static const struct sensor_reg sensor_start_seq[] = {
+	{ 0x0002, 0x0001, CANLAB_DELAY_MS },
+	{ 0x0002, 0x0000, 0 },
+	{ 0x0016, 0x2054, 0 },
+	{ 0x0018, 0x0A03, CANLAB_DELAY_MS },
+	{ 0x0018, 0x0A13, 0 },
+	{ 0x0006, 0x0106, 0 },
+	{ 0x0008, 0x0060, 0 },
+	{ 0x0022, 0x0500, 0 },
+	{ 0x0050, 0x001E, 0 },
+	{ 0x0020, 0x0008, 0 },
+	{ 0x000C, 0x0101, 0 },
+
+	{ 0x0140, 0, 0 }, { 0x0142, 0, 0 }, { 0x0144, 0, 0 }, { 0x0146, 0, 0 },
+	{ 0x0148, 0, 0 }, { 0x014A, 0, 0 }, { 0x014C, 0, 0 }, { 0x014E, 0, 0 },
+	{ 0x0150, 0, 0 }, { 0x0152, 0, 0 },
+
+	{ 0x0210, 0x0514, 0 }, { 0x0212, 0, 0 },
+	{ 0x0214, 0x0001, 0 }, { 0x0216, 0, 0 },
+	{ 0x0218, 0x0600, 0 }, { 0x021A, 0, 0 },
+	{ 0x021C, 0, 0 },      { 0x021E, 0, 0 },
+	{ 0x0220, 0x0001, 0 }, { 0x0222, 0, 0 },
+	{ 0x0224, 0x32C8, 0 }, { 0x0226, 0, 0 },
+	{ 0x0228, 0x0004, 0 }, { 0x022A, 0, 0 },
+	{ 0x022C, 0, 0 },      { 0x022E, 0, 0 },
+	{ 0x0230, 0x0005, 0 }, { 0x0232, 0, 0 },
+	{ 0x0234, 0x001F, 0 }, { 0x0236, 0, 0 },
+	{ 0x0238, 0x0001, 0 }, { 0x023A, 0, 0 },
+	{ 0x0204, 0x0001, 0 }, { 0x0206, 0, 0 },
+	{ 0x0518, 0x0001, 0 }, { 0x051A, 0, 0 },
+	{ 0x0500, 0x8087, 0 },
+	{ 0x0502, 0xA300, 0 },
+	{ 0x0004, 0x0243, 0 },
+};
+
 /* -------------------------------------------------------------------------
  * Device-specific register programming
  * ------------------------------------------------------------------------- */
 
+static int sensor_write(struct canlab *c, u16 reg, u16 val)
+{
+	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
+	int ret;
+
+	ret = i2c_master_send(c->client, buf, sizeof(buf));
+	if (ret < 0)
+		return ret;
+	return ret == sizeof(buf) ? 0 : -EIO;
+}
+ 
+static int sensor_write_seq(struct canlab *c, const struct sensor_reg *seq, size_t n)
+{
+	size_t i;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		ret = sensor_write(c, seq[i].reg, seq[i].val);
+		if (ret) {
+			dev_err(&c->client->dev, "Sensor write 0x%04x failed: %d\n",
+				seq[i].reg, ret);
+			return ret;
+		}
+		if (seq[i].delay_ms)
+			msleep(seq[i].delay_ms);
+	}
+	return 0;
+}
+
 static int canlab_start(struct canlab *c)
 {
-	struct device *dev = &c->client->dev;
 	int ret;
-	
-	ret = i2c_smbus_write_byte_data(c->client, CANLAB_REG_CAMERA, CANLAB_CAMERA_OFF);
+
+	ret = sensor_write_seq(c, sensor_stop_seq, ARRAY_SIZE(sensor_stop_seq));
 	if (ret)
-		dev_warn(dev, "camera pre-stop failed: %d\n", ret);
+		return ret;
 
-	msleep(CANLAB_RESTART_DELAY_MS);
-	dev_dbg(dev, "start: %u lanes, %lld Hz, %s clock\n",
-		c->num_data_lanes, c->link_freq,
-		(c->bus_flags & V4L2_MBUS_CSI2_NONCONTINUOUS_CLOCK) ?
-			"non-continuous" : "continuous");
-
-	ret = i2c_smbus_write_byte_data(c->client, CANLAB_REG_CAMERA, CANLAB_CAMERA_ON);
-	if (ret)
-		dev_err(dev, "camera start failed: %d\n", ret);
-
-	return ret;
+	return sensor_write_seq(c, sensor_start_seq, ARRAY_SIZE(sensor_start_seq));
 }
 
 static void canlab_stop(struct canlab *c)
 {
-	int ret;
-
-	ret = i2c_smbus_write_byte_data(c->client, CANLAB_REG_CAMERA,
-					CANLAB_CAMERA_OFF);
-	if (ret)
-		dev_warn(&c->client->dev, "camera stop failed: %d\n", ret);
+	sensor_write_seq(c, sensor_stop_seq, ARRAY_SIZE(sensor_stop_seq));
 }
 
 /* -------------------------------------------------------------------------
@@ -170,10 +212,6 @@ static int canlab_power_on(struct device *dev)
 	struct canlab *c = to_canlab(sd);
 	int ret;
 
-	/*
-	 * Steady power only. Clock / supply / reset-gpio are optional; the calls
-	 * below are no-ops for whatever the DT does not provide.
-	 */
 	ret = clk_prepare_enable(c->xclk);
 	if (ret) {
 		dev_err(dev, "failed to enable clock: %d\n", ret);
@@ -419,16 +457,17 @@ static int canlab_parse_dt(struct canlab *c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to parse endpoint\n");
 
-	/* Lane count = endpoint data-lanes (2 or 4), set by the overlay. */
-	c->num_data_lanes = bus_cfg.bus.mipi_csi2.num_data_lanes;
-	c->bus_flags = bus_cfg.bus.mipi_csi2.flags;
-
-	if (c->num_data_lanes != 2 && c->num_data_lanes != 4) {
+	/* Bridge sequence is 4-lane only; the overlay must match. */
+	if (bus_cfg.bus.mipi_csi2.num_data_lanes != CANLAB_NUM_LANES) {
 		ret = dev_err_probe(dev, -EINVAL,
-				    "data-lanes must be 2 or 4 (got %u)\n",
-				    c->num_data_lanes);
+				    "data-lanes must be %d (got %u)\n",
+				    CANLAB_NUM_LANES,
+				    bus_cfg.bus.mipi_csi2.num_data_lanes);
 		goto out_free;
 	}
+
+	c->num_data_lanes = CANLAB_NUM_LANES;
+	c->bus_flags = bus_cfg.bus.mipi_csi2.flags;
 
 	if (bus_cfg.nr_of_link_frequencies)
 		c->link_freq = bus_cfg.link_frequencies[0];
@@ -582,6 +621,6 @@ static struct i2c_driver canlab_i2c_driver = {
 };
 module_i2c_driver(canlab_i2c_driver);
 
-MODULE_DESCRIPTION("AISEN MIPI CSI-2 single-channel 640x480 UYVY source (2/4 lanes, downstream RP1 CFE)");
+MODULE_DESCRIPTION("AISEN MIPI CSI-2 single-channel 640x480 UYVY source");
 MODULE_AUTHOR("Camera Driver Development");
 MODULE_LICENSE("GPL");
