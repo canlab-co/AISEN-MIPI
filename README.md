@@ -1,6 +1,6 @@
 # AISEN-MIPI
 
-# CANLAB AISEN driver for Raspberry Pi 5
+# CANLAB AISEN LITE driver for Raspberry Pi 5
 
 Raspberry Pi 5 (RP1 CFE) V4L2 driver for the AISEN MIPI CSI-2 camera
 (640x480 UYVY, VC0, continuous clock, 4-lane or 2-lane).
@@ -18,7 +18,7 @@ target for the running kernel, including after kernel upgrades
 sudo apt install -y git
 sudo apt install -y --no-install-recommends dkms
 cd ~
-git clone https://github.com/canlab-co/AISEN-MIPI.git
+git clone -b LITE https://github.com/canlab-co/AISEN-MIPI.git
 cd AISEN-MIPI/
 sudo ./setup.sh
 ```
