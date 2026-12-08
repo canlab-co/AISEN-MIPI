@@ -1,12 +1,14 @@
 # AISEN-MIPI
 
-# CANLAB AISEN driver for Raspberry Pi 5
+# CANLAB AISEN BASE driver for Raspberry Pi 5
 
-Raspberry Pi 5 (RP1 CFE) V4L2 driver for the AISEN MIPI CSI-2 camera
-(640x480 UYVY, VC0, continuous clock, 4-lane or 2-lane).
+Raspberry Pi 5 (RP1 CFE) V4L2 driver for the AISEN BASE MIPI CSI-2 camera
+(640x480 UYVY, VC0, continuous clock, 4-lane).
 
 - aisen channel: 640x480 UYVY -> `rp1-cfe-csi2_ch0` (/dev/videoN)
-- Lanes: 4 (default) or 2 (`2lane` option, must match the firmware flashed on the camera)
+- Lanes: 4
+- Link frequency: 88.54 MHz
+- Data rate: 177.08 Mbps per lane
 
 Distributed as source + DKMS: the module is rebuilt automatically on the
 target for the running kernel, including after kernel upgrades
@@ -18,7 +20,7 @@ target for the running kernel, including after kernel upgrades
 sudo apt install -y git
 sudo apt install -y --no-install-recommends dkms
 cd ~
-git clone https://github.com/canlab-co/AISEN-MIPI.git
+git clone -b BASE https://github.com/canlab-co/AISEN-MIPI.git
 cd AISEN-MIPI/
 sudo ./setup.sh
 ```
@@ -49,7 +51,7 @@ Reboot for changes to take effect.
 ## dtoverlay options
 
 ### default
-Base overlay with no options — `dtoverlay=canlab-aisen` — uses:
+The overlay with no options — `dtoverlay=canlab-aisen` — uses:
 
 | setting | value                  |
 | ------- | ---------------------- |
@@ -62,12 +64,7 @@ Add these parameters to change the defaults:
 | option  | description                                   |
 | ------- | --------------------------------------------- |
 | `cam0`  | Use CAM0 port instead of CAM1                 |
-| `2lane` | Use 2 data lanes (sensor and CSI `data-lanes` become `<1 2>`) |
-
-Options can be combined: `dtoverlay=canlab-aisen,2lane,cam0`
-
-The lane setting must match the firmware actually flashed on the camera
-(4-lane vs 2-lane firmware).
+Example: `dtoverlay=canlab-aisen,cam0`
 
 ## Runtime pipeline setup
 
@@ -84,20 +81,21 @@ streaming:
 sudo ./setup-aisen.sh
 ```
 
-The script finds the `rp1-cfe` media device, the `aisen 11-0033` subdevice and
+The script finds the `rp1-cfe` media device, the `aisen 11-000e` subdevice and
 the video node behind `rp1-cfe-csi2_ch0`, then sets `UYVY8_1X16/640x480` along
 the path. It prints the video node to use.
 
 Verify the driver probed:
 
 ```
-# aisen 11-0033: aisen: VC0 640x480 (pad0/ch0) UYVY, 4 lanes, 200000000 Hz continuous
+dmesg | grep -i aisen
+# Example: aisen 11-000e: aisen: VC0 640x480 (pad0/ch0) UYVY, 4 lanes, 88540000 Hz continuous
 ```
 
-To confirm the lane option reached the final device tree:
+To inspect the camera node in the final device tree:
 
 ```
-dtc -I fs /proc/device-tree 2>/dev/null | grep -A8 "aisen@33"
+dtc -I fs /proc/device-tree 2>/dev/null | grep -A20 "aisen@0e"
 ```
 
 ## Streaming
